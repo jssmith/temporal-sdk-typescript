@@ -180,6 +180,19 @@ export interface NativeWorkerLike {
   replaceClient: OmitFirstParam<typeof native.workerReplaceClient>;
 }
 
+/**
+ * What {@link Worker.createForPlugin} needs from the host: the native worker surface plus the
+ * host's Core validate result (serialized `coresdk.NamespaceInfo`).
+ */
+export interface PluginWorkerBridge extends NativeWorkerLike {
+  validate(): Promise<Buffer>;
+}
+
+export interface PluginWorkerOptions {
+  /** Activity types registered in the same version by other plug-ins or processes. */
+  extraActivityNames?: Iterable<string>;
+}
+
 export interface NativeReplayHandle {
   worker: NativeWorkerLike;
   historyPusher: native.HistoryPusher;
@@ -615,12 +628,65 @@ export class Worker {
     );
   }
 
+  /**
+   * Create a Worker whose Core worker lives in a host process (pluggable language runtime).
+   *
+   * `bridge` replaces the native worker: the host owns polling, completion and heartbeats with
+   * Core, so no native connection or native worker is created and no server validation happens
+   * here; `bridge.validate()` returns the host's Core `NamespaceInfo`. `extraActivityNames` are
+   * activity types registered elsewhere in the same version (possibly another language), so that
+   * local activities implemented outside this process pass the workflow-side registration check.
+   */
+  public static async createForPlugin(
+    bridge: PluginWorkerBridge,
+    options: Omit<WorkerOptions, 'connection'>,
+    pluginOptions: PluginWorkerOptions = {}
+  ): Promise<Worker> {
+    assertSupportedBunVersion();
+    const plugins = options.plugins ?? [];
+    for (const plugin of plugins) {
+      if (plugin.configureWorker !== undefined) {
+        options = await plugin.configureWorker(options);
+      }
+    }
+    if (!options.taskQueue) {
+      throw new TypeError('Task queue name is required');
+    }
+    throwIfReservedName('task queue', options.taskQueue);
+    const runtime = Runtime.instance();
+    const logger = LoggerWithComposedMetadata.compose(runtime.logger, {
+      sdkComponent: SdkComponent.worker,
+      taskQueue: options.taskQueue,
+    });
+    const metricMeter = runtime.metricMeter.withTags({
+      namespace: options.namespace ?? 'default',
+      taskQueue: options.taskQueue,
+    });
+    const compiledOptions = compileWorkerOptions(options, logger, metricMeter);
+    coresdk.NamespaceInfo.decode(new Uint8Array(await bridge.validate()));
+    const bundle = await this.getOrCreateBundle(compiledOptions, logger);
+    const workflowCreator = bundle
+      ? await this.createWorkflowCreator(bundle, compiledOptions, logger, pluginOptions.extraActivityNames)
+      : undefined;
+    return new this(
+      runtime,
+      bridge,
+      workflowCreator,
+      addBuildIdIfMissing(compiledOptions, bundle?.code),
+      logger,
+      metricMeter,
+      plugins,
+      undefined
+    );
+  }
+
   protected static async createWorkflowCreator(
     workflowBundle: WorkflowBundleWithSourceMapAndFilename,
     compiledOptions: CompiledWorkerOptions,
-    logger: Logger
+    logger: Logger,
+    extraActivityNames: Iterable<string> = []
   ): Promise<WorkflowCreator> {
-    const registeredActivityNames = new Set(compiledOptions.activities.keys());
+    const registeredActivityNames = new Set([...compiledOptions.activities.keys(), ...extraActivityNames]);
     const patchActivationCallback =
       compiledOptions.patchActivationCallback === undefined
         ? undefined

@@ -75,7 +75,15 @@ export {
   TelemetryOptions,
 } from './runtime-options';
 export * from './sinks';
-export { DataConverter, defaultPayloadConverter, State, Worker, WorkerStatus } from './worker';
+export {
+  DataConverter,
+  defaultPayloadConverter,
+  PluginWorkerBridge,
+  PluginWorkerOptions,
+  State,
+  Worker,
+  WorkerStatus,
+} from './worker';
 export {
   CompiledWorkerOptions,
   PatchActivationCallback,
